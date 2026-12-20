@@ -1,0 +1,96 @@
+name: Build PaoLink APK
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      # secrets 不能直接写在 if 条件里，先在 job 级转成布尔字符串
+      HAS_KEYSTORE: ${{ secrets.KEYSTORE_BASE64 != '' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages
+        run: |
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager --install "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358" "cmake;3.22.1"
+
+      - name: Install apktool and friends
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y apktool perl unzip curl
+
+      # 从 MiAuto 0.1.1 发布包提取闭源的 ICCOA CarLink SDK，打补丁后写入 app/libs/icar-sdk.dex
+      - name: Extract ICCOA CarLink SDK from MiAuto 0.1.1
+        run: bash tools/build-sdk.sh
+
+      - name: Prepare signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -e
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > release.jks
+            store_pass="$KEYSTORE_PASSWORD"
+            key_alias="${KEY_ALIAS:-paolink}"
+            key_pass="${KEY_PASSWORD:-$KEYSTORE_PASSWORD}"
+            echo "使用仓库 secrets 中的签名密钥"
+          else
+            keytool -genkeypair -keystore release.jks -alias paolink -keyalg RSA -keysize 2048 \
+              -validity 10000 -storepass paolink123 -keypass paolink123 \
+              -dname "CN=PaoLink, OU=Personal, O=PaoLink, C=CN"
+            store_pass=paolink123
+            key_alias=paolink
+            key_pass=paolink123
+            echo "::notice::未配置 KEYSTORE_BASE64，已自动生成临时签名密钥（每次构建签名不同，覆盖升级前请先卸载旧版）"
+          fi
+          cat > key.properties <<EOF
+          storeFile=$GITHUB_WORKSPACE/release.jks
+          storePassword=$store_pass
+          keyAlias=$key_alias
+          keyPassword=$key_pass
+          EOF
+
+      - name: Build release APK
+        run: ./gradlew :app:assembleGithubRelease --no-daemon
+
+      - name: Verify APK
+        run: |
+          ls -l app/build/outputs/apk/github/release/
+          APK="$(ls app/build/outputs/apk/github/release/*.apk | head -n 1)"
+          echo "检查 ICCOA SDK dex 是否已注入："
+          unzip -l "$APK" | grep -E 'classes[0-9]*\.dex'
+          echo "检查签名："
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$APK"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: PaoLink-release-apk
+          path: app/build/outputs/apk/github/release/*.apk
+          if-no-files-found: error
+
+      # 没有配置签名 secret 时，把自动生成的密钥也存一份，便于以后固定签名做覆盖升级
+      - name: Upload generated signing key
+        if: env.HAS_KEYSTORE != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: paolink-signing-key
+          path: |
+            release.jks
+            key.properties
